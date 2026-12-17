@@ -9,13 +9,49 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Turno</title>
-  <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <script>
-    // Тема — из настроек Telegram (а не телефона), до первой отрисовки, чтобы не мигало
+    // Данные входа Telegram берём прямо из адреса страницы (#tgWebAppData=…).
+    // Так приложение работает, даже если скрипт с telegram.org не загрузился
+    // (у некоторых мобильных операторов этот сайт тормозит или недоступен).
     (function () {
-      var w = window.Telegram && window.Telegram.WebApp, dark = false;
-      try { dark = w && w.colorScheme ? w.colorScheme === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches; } catch (e) {}
+      var data = '', theme = null;
+      try {
+        [location.hash.slice(1), location.search.slice(1)].forEach(function (src) {
+          if (!src) return;
+          var q = new URLSearchParams(src);
+          if (!data && q.get('tgWebAppData')) data = q.get('tgWebAppData');
+          if (!theme && q.get('tgWebAppThemeParams')) { try { theme = JSON.parse(q.get('tgWebAppThemeParams')); } catch (e) {} }
+        });
+        if (data) sessionStorage.setItem('turno_initdata', data);
+        else data = sessionStorage.getItem('turno_initdata') || '';
+      } catch (e) {}
+      window.__tgUrlInitData = data;
+
+      // Тема — из настроек Telegram (а не телефона), до первой отрисовки, чтобы не мигало
+      var dark = false;
+      try {
+        var bg = theme && theme.bg_color, m = bg && String(bg).match(/^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i);
+        if (m) dark = (0.299 * parseInt(m[1], 16) + 0.587 * parseInt(m[2], 16) + 0.114 * parseInt(m[3], 16)) < 128;
+        else dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+      } catch (e) {}
       document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+
+      // Скрипт Telegram грузится, не останавливая страницу. Не ответил за 8 секунд — работаем без него.
+      // Если telegram.org недоступен, пробуем копию рядом с приложением (файл telegram-web-app.js в репозитории).
+      function load(src) {
+        return new Promise(function (ok) {
+          var s = document.createElement('script');
+          s.src = src;
+          s.onload = function () { ok(!!(window.Telegram && window.Telegram.WebApp)); };
+          s.onerror = function () { ok(false); };
+          document.head.appendChild(s);
+        });
+      }
+      var main = load('https://telegram.org/js/telegram-web-app.js').then(function (ok) {
+        if (ok) { window.__tgSrc = 'telegram.org'; return; }
+        return load('telegram-web-app.js').then(function (ok2) { window.__tgSrc = ok2 ? 'local' : 'none'; });
+      });
+      window.__tgReady = Promise.race([main, new Promise(function (r) { setTimeout(function () { window.__tgSrc = window.__tgSrc || 'timeout'; r(); }, 8000); })]);
     })();
   </script>
   <style>
@@ -1850,7 +1886,7 @@
   </nav>
 
   <script>
-  (function () {
+  (window.__tgReady || Promise.resolve()).then(function () {
     'use strict';
 
     // ═══════════════════════════════════════════════════════════
@@ -2003,14 +2039,19 @@
     };
 
     function getTgInitData() {
-      try { return (tg && typeof tg.initData === 'string' && tg.initData) || ''; }
-      catch (e) { return ''; }
+      try { return (tg && typeof tg.initData === 'string' && tg.initData) || window.__tgUrlInitData || ''; }
+      catch (e) { return window.__tgUrlInitData || ''; }
+    }
+    function getTgUser() {
+      try {
+        if (tg && tg.initDataUnsafe && tg.initDataUnsafe.user) return tg.initDataUnsafe.user;
+        const raw = new URLSearchParams(getTgInitData()).get('user');
+        return raw ? JSON.parse(raw) : null;
+      } catch (e) { return null; }
     }
     function getTgUserId() {
-      try {
-        const id = tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.id;
-        return id ? String(id) : '';
-      } catch (e) { return ''; }
+      const u = getTgUser();
+      return u && u.id ? String(u.id) : '';
     }
 
     function escapeHtml(s) {
@@ -2352,7 +2393,8 @@
       else if (n.h >= 18 || n.h < 5) greeting = 'Добрый вечер';
 
       let name = 'друг';
-      if (tg && tg.initDataUnsafe && tg.initDataUnsafe.user) name = tg.initDataUnsafe.user.first_name || 'друг';
+      const tgUser = getTgUser();
+      if (tgUser) name = tgUser.first_name || 'друг';
       document.getElementById('greeting').innerHTML = '<span class="g-hi">' + greeting + ',</span><span class="g-name">' + escapeHtml(name) + '!</span>';
 
       const dName = WEEKDAYS[n.wd];
@@ -4184,7 +4226,7 @@
     // СПЛЭШ
     // ═══════════════════════════════════════════════════════════
     // Заставка показывается не меньше SPLASH_MIN_MS — чтобы надпись и полоски успели доиграть
-    const SPLASH_MIN_MS = 5400;
+    let SPLASH_MIN_MS = 5400;   // при повторном входе с сохранённым расписанием — короче (см. boot)
     function hideSplash() {
       if (__splashHidden) return;
       __splashHidden = true;
@@ -4241,7 +4283,8 @@
     function shareContact() {
       const btn = document.getElementById('sharePhone');
       const msg = document.getElementById('phoneFormMsg');
-      if (!tg || !tg.requestContact) { msg.textContent = 'Обновите Telegram до последней версии'; return; }
+      if (!tg) { msg.textContent = 'Не загрузился модуль Telegram. Проверьте интернет (или выключите VPN), закройте и снова откройте приложение'; return; }
+      if (!tg.requestContact) { msg.textContent = 'Обновите Telegram до последней версии'; return; }
       msg.textContent = '';
       tg.requestContact(async (ok, event) => {
         if (!ok) return;
@@ -4443,9 +4486,13 @@
         showFatal('<b>Приложение не настроено.</b> Заполните WEB_APP_URL в начале скрипта.');
         return;
       }
-      if (!tg || !getTgInitData()) {
+      if (!getTgInitData()) {
         await ensureSplashMinTime(); hideSplash();
-        showFatal('Откройте приложение через Telegram-бота: <a href="' + BOT_LINK + '" style="color:var(--brand-text)">' + escapeHtml(BOT_LINK.replace('https://', '')) + '</a>');
+        const why = !tg ? 'T1: модуль Telegram не загрузился (' + (window.__tgSrc || '?') + ')'
+          : 'T2: Telegram не передал данные входа (' + (tg.platform || '?') + ', v' + (tg.version || '?') + ')';
+        showFatal('Откройте приложение через Telegram-бота: <a href="' + BOT_LINK + '" style="color:var(--brand-text)">' + escapeHtml(BOT_LINK.replace('https://', '')) + '</a>' +
+          '<br><br>Открываете через бота и всё равно видите это? Нажмите кнопку «Моё расписание» слева от поля ввода сообщения, обновите Telegram и проверьте интернет.' +
+          '<br><br><span style="opacity:.6;font-size:12px">Код для руководителя: ' + escapeHtml(why) + '</span>');
         return;
       }
 
@@ -4453,7 +4500,7 @@
 
       // Мгновенный показ из кэша этого же пользователя — свежие данные догрузятся в фоне
       const cached = loadCache();
-      if (cached) { applyData(cached); showApp(); hideSplash(); }
+      if (cached) { SPLASH_MIN_MS = 2200; applyData(cached); showApp(); hideSplash(); }
 
       try {
         const resp = await fetchBootstrap();
@@ -4608,7 +4655,7 @@
 
     // Для автотестов функций времени (не влияет на работу)
     window.__turnoTest = { convertSlot, slotDuration, isNightShift, buildMonthCells, minToTime, timeToMin, buildGoogleCalendarUrl };
-  })();
+  });
   </script>
 </body>
 </html>
